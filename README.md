@@ -149,7 +149,7 @@ python src/train_baseline.py
 Launch the web application:
 
 ```bash
-streamlit run src/web_app.py
+python -m streamlit run src/lingualens_app.py
 ```
 
 Alternatively, use the command-line interface:
