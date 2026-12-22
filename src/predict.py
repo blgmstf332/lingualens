@@ -2,6 +2,8 @@
 from pathlib import Path
 import joblib
 
+from language_gate import LanguageGate
+
 
 # 1. Kaydedilen modelin konumu
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -27,6 +29,10 @@ if not MODEL_PATH.is_file():
 # 4. Eğitilmiş modeli yükle
 model = joblib.load(MODEL_PATH)
 
+# Desteklenmeyen dil denetimi (dosyası yoksa atlanır)
+GATE_PATH = BASE_DIR / "models" / "language_gate.joblib"
+gate = LanguageGate.load(GATE_PATH) if GATE_PATH.is_file() else None
+
 print("Dil tespit modeli yüklendi.")
 print("Desteklenen diller: Türkçe, İngilizce, Almanca, Fransızca")
 
@@ -49,5 +55,9 @@ while True:
         predicted_code,
         predicted_code
     )
+
+    if gate is not None and not gate.check(text).accepted:
+        print(f"Bu metnin dilini tanımıyorum. (Dört dil içinde en yakını: {language})")
+        continue
 
     print(f"Tahmin edilen dil: {language} ({predicted_code})")

@@ -3,9 +3,11 @@
 Kurulum: Bu dosyayı proje içindeki src/lingualens_app.py olarak kaydedin.
 Çalıştırma: python -m streamlit run src/lingualens_app.py
 Model: models/language_detector_char.joblib (mevcut eğitilmiş Pipeline)
+Desteklenmeyen dil denetimi: models/language_gate.joblib (yoksa uygulama onsuz çalışır)
 """
 
 from pathlib import Path
+import json
 import random
 import hashlib
 
@@ -15,9 +17,15 @@ import pandas as pd
 import streamlit as st
 from sklearn.metrics import confusion_matrix, classification_report
 
+from csv_input import SEPARATORS, read_csv
+from language_gate import LanguageGate
+
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MODEL_PATH = PROJECT_ROOT / "models" / "language_detector_char.joblib"
+GATE_PATH = PROJECT_ROOT / "models" / "language_gate.joblib"
+GATE_METRICS_PATH = PROJECT_ROOT / "reports" / "language_gate_metrics.json"
+TEST_RESULTS_PATH = PROJECT_ROOT / "reports" / "test_results.json"
 TEST_DATA_PATH = PROJECT_ROOT / "data" / "processed" / "short_focused_dataset.csv"
 MAX_CSV_ROWS = 5000
 MAX_CSV_BYTES = 5 * 1024 * 1024
@@ -116,6 +124,28 @@ st.set_page_config(page_title="LinguaLens | Dil Tespiti", page_icon="💬", layo
 def load_model():
     """Önceden eğitilmiş modeli yalnızca yükler, yeniden eğitmez."""
     return joblib.load(MODEL_PATH)
+
+
+@st.cache_resource(show_spinner=False)
+def load_gate():
+    """Desteklenmeyen dil denetimi; dosyası yoksa None."""
+    return LanguageGate.load(GATE_PATH) if GATE_PATH.is_file() else None
+
+
+REJECTION_TEXT = {
+    "no_text": "Metinde harf bulunamadı; dili belirlenemez.",
+    "script": "Metnin çoğu Latin alfabesiyle yazılmamış. Desteklenen dört dil Latin alfabesi kullanır.",
+    "language": (
+        "Metin Türkçe, İngilizce, Almanca veya Fransızcaya yeterince benzemiyor. "
+        "Başka bir dil, özel isim veya bağlamı az bir ifade olabilir."
+    ),
+}
+STATUS_TEXT = {
+    "ok": "Tanındı",
+    "no_text": "Harf yok",
+    "script": "Tanınmadı: farklı alfabe",
+    "language": "Tanınmadı: dört dile benzemiyor",
+}
 
 
 def name_of(label):
@@ -291,6 +321,7 @@ try:
         st.info("Mevcut modelinizi yeniden eğitmeden, dosyayı models/ klasörüne yerleştirin.")
         st.stop()
     model = load_model()
+    gate = load_gate()
 except Exception as exc:
     st.error(f"Model yüklenemedi: {exc}")
     st.stop()
@@ -362,6 +393,7 @@ with tab_predict:
         result_panel = None
 
     prediction = None
+    gate_result = None
     error_message = None
     if show_results:
         analyzed_text = st.session_state["analysis_text"]
@@ -371,6 +403,7 @@ with tab_predict:
             second_i = int(ranking[1])
             winner = classes[best_i]
             prediction = (classes, probs, ranking, best_i, second_i, winner)
+            gate_result = gate.check(analyzed_text) if gate else None
         except Exception as exc:
             error_message = str(exc)
 
@@ -388,7 +421,7 @@ with tab_predict:
             st.write(" ")  # Düğmeyi seçim kutusuyla yaklaşık aynı hizaya getirir.
             st.button(
                 "🔄 Farklı örnekler",
-                use_container_width=True,
+                width="stretch",
                 on_click=refresh_examples,
                 help="Dört dilden 12 yeni örnek getirir; önceki örnekleri tekrar etmez.",
             )
@@ -405,7 +438,7 @@ with tab_predict:
         st.button(
             "Dili Tespit Et",
             type="primary",
-            use_container_width=True,
+            width="stretch",
             on_click=analyze_text,
         )
 
@@ -435,18 +468,38 @@ with tab_predict:
 
             if error_message:
                 st.error(f"Tahmin sırasında hata oluştu: {error_message}")
+            elif gate_result is not None and not gate_result.accepted:
+                st.error("**Bu metnin dilini tanımıyorum.** " + REJECTION_TEXT[gate_result.reason])
             elif prediction is not None:
                 st.success(f"Tahmin edilen dil: **{name_of(winner)} ({winner})**")
 
             st.button(
                 "Yeni analiz / Başlangıca dön",
-                use_container_width=True,
+                width="stretch",
                 on_click=reset_analysis,
             )
 
+    rejected = gate_result is not None and not gate_result.accepted
     if show_results and result_panel is not None and prediction is not None:
         with result_panel:
-            st.subheader("Dillere göre tahmin olasılıkları")
+            if rejected:
+                st.subheader("Neden tanınmadı?")
+                if gate_result.score is not None:
+                    st.write(
+                        f"Yardımcı model, metnin dört dilden birine ait olmasına "
+                        f"**{gate_result.score:.3f}** skor verdi. Bu uzunluktaki metinler "
+                        f"için kabul eşiği **{gate_result.threshold:.3f}**."
+                    )
+                    st.caption(
+                        "Eşikler doğrulama verisinde seçildi. Skor kalibre edilmiş güven "
+                        "değildir; desteklenen dildeki kısa metinler de bazen reddedilir."
+                    )
+                st.caption(
+                    "Aşağıdaki olasılıklar yalnızca dört dil arasındaki karşılaştırmadır; "
+                    "metnin bu dillerden birinde olduğunu göstermez."
+                )
+            st.subheader("Yalnızca dört dil arasındaki karşılaştırma" if rejected
+                         else "Dillere göre tahmin olasılıkları")
             for i in ranking:
                 probability = float(probs[i])
                 st.progress(
@@ -460,21 +513,26 @@ with tab_predict:
 
             top_p = float(probs[best_i])
             gap_p = float(probs[best_i] - probs[second_i])
-            metric_one, metric_two = st.columns(2)
-            metric_one.metric("En yüksek sınıf olasılığı", f"%{top_p * 100:.1f}")
-            metric_two.metric("İlk iki sınıf farkı", f"{gap_p * 100:.1f} yüzde puan")
-            caution = ambiguity_message(probs)
+            if not rejected:
+                metric_one, metric_two = st.columns(2)
+                metric_one.metric("En yüksek sınıf olasılığı", f"%{top_p * 100:.1f}")
+                metric_two.metric("İlk iki sınıf farkı", f"{gap_p * 100:.1f} yüzde puan")
+            caution = None if rejected else ambiguity_message(probs)
             if caution:
                 st.warning(caution)
             st.caption(
-                "Model yalnızca Türkçe, İngilizce, Almanca ve Fransızcayı bilir. "
-                "Desteklenmeyen bir dil veya anlamsız metin girilirse de bu "
-                "dört sınıftan birini seçer; bunun için ayrı bir reddetme sınıfı yoktur. "
+                "Model yalnızca Türkçe, İngilizce, Almanca ve Fransızcayı bilir ve her "
+                "metin için bu dörtten birini seçer. "
+                + ("Desteklenmeyen dilleri ayrı bir denetim yakalamaya çalışır; tek "
+                   "kelimede ve bu dört dile çok yakın dillerde sık yanılır. "
+                   if gate else
+                   "Desteklenmeyen dil denetimi yüklü olmadığı için başka diller reddedilmez. ") +
                 "Uyarı eşikleri (%60 olasılık, 15 yüzde puan fark) deneysel olarak "
                 "kalibre edilmiş karar sınırları değildir."
             )
 
-            st.subheader("Model bu dili neden seçti?")
+            st.subheader("Dört dil arasında neden bu öne çıktı?" if rejected
+                         else "Model bu dili neden seçti?")
             st.write(
                 f"Aşağıdaki karakter örüntüleri, **{name_of(winner)}** sınıfının "
                 f"**{name_of(classes[second_i])}** sınıfına göre daha yüksek "
@@ -491,7 +549,7 @@ with tab_predict:
                     st.dataframe(
                         explanation.style.format({"Katkı": "{:.4f}"}),
                         hide_index=True,
-                        use_container_width=True,
+                        width="stretch",
                     )
                     st.caption("␠ işareti, karakter n-gramı içindeki boşluğu temsil eder.")
             except Exception as exc:
@@ -526,33 +584,63 @@ with tab_performance:
         "(30.000 / 50.000); sonuç farkı yalnızca n-gram türüne bağlanamaz."
     )
 
+    if GATE_METRICS_PATH.is_file():
+        st.divider()
+        st.subheader("Desteklenmeyen dil denetimi")
+        gate_metrics = json.loads(GATE_METRICS_PATH.read_text(encoding="utf-8"))
+        gate_rows = {
+            "Tanınmayan dili yakalama (eğitimde görülen 25 dil)":
+                gate_metrics["detection_latin_seen_languages"]["gate"],
+            "Tanınmayan dili yakalama (eğitimde görülmemiş diller)":
+                gate_metrics["detection_latin_unseen_languages"],
+            "Desteklenen dili yanlışlıkla reddetme":
+                gate_metrics["false_rejection"]["gate"],
+        }
+        lengths = {"1": "1 kelime", "2-3": "2–3 kelime", "4-7": "4–7 kelime", "8+": "8+ kelime"}
+        st.table(pd.DataFrame({
+            title: {label: f"%{100 * values[key]['rate']:.1f}" for key, label in lengths.items()}
+            for title, values in gate_rows.items()
+        }).T)
+        st.caption(
+            "Ayrılmış test verisinde ölçüldü (MASSIVE 1.1 ve projenin test kümesi). "
+            "Yalnızca Latin alfabeli diller sayıldı; farklı alfabeler kuralla ayrıldığı için "
+            "ortalamayı yapay olarak yükseltirdi. Eğitimde görülmemiş Azericede yakalama "
+            f"yalnızca %{100 * gate_metrics['detection_unseen_by_language']['az']['all']['rate']:.0f}."
+        )
+
     st.divider()
     st.subheader("Confusion Matrix · Character modeli")
-    st.caption(
-        "Eğitilmiş modeli değiştirmeden, `short_focused_dataset.csv` dosyasındaki "
-        "`split=test` kayıtları üzerinde yeniden hesaplanır. "
-        "Satırlar gerçek dili, sütunlar modelin tahminini gösterir."
-    )
+    st.caption("Satırlar gerçek dili, sütunlar modelin tahminini gösterir.")
 
-    if not TEST_DATA_PATH.is_file():
-        st.info(
-            "Gerçek Confusion Matrix için test veri dosyası bulunamadı: "
-            "`data/processed/short_focused_dataset.csv`. "
-            "Önceden hazırladığın veri dosyasını bu konumda tutman yeterli; "
-            "yeni model eğitilmeyecek."
-        )
+    has_test_data = TEST_DATA_PATH.is_file()
+    if not has_test_data and not TEST_RESULTS_PATH.is_file():
+        st.info("Test verisi ve kayıtlı test sonuçları bulunamadı.")
     else:
-        st.caption("Bu hesaplama ilk çalıştırmada birkaç saniye sürebilir; sonuçlar önbellekte tutulur.")
-        if st.button("Gerçek test matrisini hesapla / yenile", key="compute_confusion"):
-            st.session_state["show_confusion_matrix"] = True
-        if st.session_state.get("show_confusion_matrix", False):
+        if has_test_data:
+            st.caption(
+                "`short_focused_dataset.csv` dosyasındaki `split=test` kayıtları üzerinde "
+                "yeniden hesaplanır. İlk hesaplama birkaç saniye sürebilir."
+            )
+            if st.button("Gerçek test matrisini hesapla / yenile", key="compute_confusion"):
+                st.session_state["show_confusion_matrix"] = True
+        else:
+            st.info(
+                "Veri seti depoda paylaşılmadığı için önceden hesaplanıp kaydedilmiş "
+                "test sonuçları gösteriliyor."
+            )
+        if not has_test_data or st.session_state.get("show_confusion_matrix", False):
             try:
-                data_stat = TEST_DATA_PATH.stat()
-                model_stat = MODEL_PATH.stat()
-                n_test, test_labels, cm, report = cached_confusion_results(
-                    model, str(TEST_DATA_PATH), data_stat.st_mtime_ns,
-                    data_stat.st_size, model_stat.st_mtime_ns, model_stat.st_size,
-                )
+                if has_test_data:
+                    data_stat = TEST_DATA_PATH.stat()
+                    model_stat = MODEL_PATH.stat()
+                    n_test, test_labels, cm, report = cached_confusion_results(
+                        model, str(TEST_DATA_PATH), data_stat.st_mtime_ns,
+                        data_stat.st_size, model_stat.st_mtime_ns, model_stat.st_size,
+                    )
+                else:
+                    saved = json.loads(TEST_RESULTS_PATH.read_text(encoding="utf-8"))
+                    n_test, test_labels = saved["n"], saved["labels"]
+                    cm, report = np.array(saved["matrix"]), saved["report"]
                 label_names = [name_of(x) for x in test_labels]
                 st.caption(f"Değerlendirilen gerçek test kaydı: **{n_test:,}**")
                 display_mode = st.radio(
@@ -577,7 +665,7 @@ with tab_performance:
                     matrix_df.style.format(format_string).background_gradient(
                         cmap="Blues", axis=None
                     ),
-                    use_container_width=True,
+                    width="stretch",
                 )
                 st.caption(
                     "Ana köşegendeki hücreler doğru tahminleri, köşegen dışındaki "
@@ -599,10 +687,10 @@ with tab_performance:
                         "F1": "{:.4f}", "Test örneği": "{:.0f}",
                     }),
                     hide_index=True,
-                    use_container_width=True,
+                    width="stretch",
                 )
                 st.caption(
-                    f"Canlı test Macro F1: **{report['macro avg']['f1-score']:.4f}** · "
+                    f"Test Macro F1: **{report['macro avg']['f1-score']:.4f}** · "
                     f"Accuracy: **{report['accuracy']:.4f}**. "
                     "Önceki rapor sonuçlarıyla bir fark varsa test dosyası ve "
                     "model sürümleri karşılaştırılmalıdır."
@@ -624,9 +712,8 @@ with tab_batch:
 
     uploaded = st.file_uploader("CSV dosyanı seç", type=["csv"], key="bulk_csv")
     separator = st.selectbox(
-        "CSV sütun ayırıcı", [",", ";", "\t"],
-        format_func=lambda x: {",": "Virgül (,) ", ";": "Noktalı virgül (;) ",
-                               "\t": "Sekme (Tab)"}[x],
+        "CSV sütun ayırıcı", ["auto", *SEPARATORS],
+        format_func=lambda x: SEPARATORS.get(x, "Otomatik algıla"),
         key="bulk_separator",
     )
 
@@ -635,10 +722,10 @@ with tab_batch:
             st.error("Dosya çok büyük. En fazla 5 MB boyutunda CSV yükleyin.")
         else:
             try:
-                uploaded.seek(0)
-                df_batch = pd.read_csv(
-                    uploaded, sep=separator, encoding="utf-8-sig", dtype=str,
-                    keep_default_na=False, nrows=MAX_CSV_ROWS + 1,
+                df_batch, used_separator, encoding = read_csv(
+                    uploaded.getvalue(),
+                    None if separator == "auto" else separator,
+                    max_rows=MAX_CSV_ROWS + 1,
                 )
                 if len(df_batch) > MAX_CSV_ROWS:
                     st.error(f"En fazla {MAX_CSV_ROWS:,} satır analiz edilebilir.")
@@ -657,7 +744,9 @@ with tab_batch:
                         key="batch_text_column",
                     )
                     st.caption(
-                        f"{len(df_batch):,} satır okundu. Analiz edilecek sütun: `{text_column}`"
+                        f"{len(df_batch):,} satır okundu. Analiz edilecek sütun: `{text_column}` · "
+                        f"Ayırıcı: {SEPARATORS.get(used_separator, 'yok (tek sütun)')} · "
+                        f"Kodlama: {encoding}"
                     )
                     signature = (
                         uploaded.name, uploaded.size, separator, text_column,
@@ -673,6 +762,22 @@ with tab_batch:
                             result["tahmin_dili"] = [
                                 name_of(x) if x else "" for x in pred_codes
                             ]
+                            if gate:
+                                checks = gate.check_many(df_batch[text_column].tolist())
+                                filled = pred_codes != ""
+                                result["taninma_durumu"] = [
+                                    STATUS_TEXT[c.reason] if ok else ""
+                                    for c, ok in zip(checks, filled)
+                                ]
+                                # Reddedilen satırda dil adı yazılmaz; en yakın aday ayrı durur.
+                                result["en_yakin_desteklenen_dil"] = [
+                                    "" if c.reason == "no_text" else name
+                                    for c, name in zip(checks, result["tahmin_dili"])
+                                ]
+                                rejected_rows = [ok and not c.accepted
+                                                 for c, ok in zip(checks, filled)]
+                                result.loc[rejected_rows, "tahmin_kodu"] = "bilinmiyor"
+                                result.loc[rejected_rows, "tahmin_dili"] = "Tanınmıyor"
                             for i, lang in enumerate(labels):
                                 result[f"olasilik_{lang}"] = np.round(
                                     prob_matrix[:, i], 4
@@ -692,23 +797,27 @@ with tab_batch:
                             and "batch_result" in st.session_state):
                         result = st.session_state["batch_result"]
                         valid = result["tahmin_kodu"].ne("").sum()
+                        unknown_rows = result["tahmin_kodu"].eq("bilinmiyor").sum()
                         st.success(
-                            f"{valid:,} metin için tahmin üretildi; "
+                            f"{valid - unknown_rows:,} metnin dili tahmin edildi; "
+                            f"{unknown_rows:,} metnin dili tanınmadı; "
                             f"{len(result) - valid:,} boş metin atlandı."
                         )
                         st.dataframe(result.head(30), hide_index=True,
-                                     use_container_width=True)
+                                     width="stretch")
                         st.download_button(
                             "📥 Sonuçları CSV olarak indir",
                             data=csv_download_bytes(result),
                             file_name="lingualens_toplu_sonuclar.csv",
                             mime="text/csv",
-                            use_container_width=True,
+                            width="stretch",
                         )
                         st.caption(
                             "Olasılıklar 0–1 aralığındadır, kalibre edilmiş güven "
-                            "değeri değildir. Desteklenmeyen dillerin reddedilmesi "
-                            "bu modelde uygulanmamıştır."
+                            "değeri değildir. "
+                            + ("Desteklenmeyen dil denetimi hata yapabilir; "
+                               "en çok tek kelimelik metinlerde yanılır." if gate else
+                               "Desteklenmeyen dil denetimi yüklü değil.")
                         )
             except Exception as exc:
                 st.error(f"CSV okunamadı veya analiz edilemedi: {exc}")
