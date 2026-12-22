@@ -32,6 +32,7 @@ LinguaLens is a multilingual natural language processing application designed to
 - Length-based performance evaluation.
 - Comparative error analysis.
 - Interactive Streamlit interface and CLI prediction.
+- Unsupported-language check that can answer "I do not recognise this language".
 
 ## Dataset
 
@@ -86,7 +87,8 @@ flowchart TD
 ## Model Performance
 ![LinguaLens model performance visualization](assets/model-performance.svg)
 
-This chart summarizes the reported Macro F1 scores of the two baseline language detection models and the short-text subset performance of the character-based model.
+This chart shows the test Macro F1 of both models on all test texts and on the 1–3 word subset. The subset has only 105 texts, 74 of them Turkish, so the small gap between the models there is not statistically meaningful.
+
 | Model | Reported Test Macro F1 |
 |---|---:|
 | Word N-gram + Logistic Regression | 0.9965 |
@@ -95,6 +97,43 @@ This chart summarizes the reported Macro F1 scores of the two baseline language 
 The character model achieved a reported Macro F1 of **0.8793** on the subset of test texts containing 1–3 words.
 
 Character-level features achieved the highest reported overall test performance. However, very short texts remain more challenging because of limited linguistic context.
+
+## Effect of Text Length
+
+To isolate length, fragments of 1–8 words were cut from the same 2,112 test sentences and scored by both models:
+
+| Words | Character model Macro F1 | Word model Macro F1 |
+|---|---:|---:|
+| 1 | **0.869** | 0.665 |
+| 2 | **0.961** | 0.865 |
+| 3 | **0.984** | 0.953 |
+| 8 | 0.999 | 1.000 |
+
+![Macro F1 by text length](reports/length_experiment/uzunluk_macro_f1.png)
+
+Cut fragments are not natural short texts. Method, confidence intervals, the MASSIVE results and limitations (in Turkish): `reports/length_experiment/NOTLAR.md`. To reproduce: `python src/length_experiment.py --massive data/raw/massive/1.1/data`.
+
+## Unsupported-Language Check
+
+A separate check runs before the four-language model, which is unchanged. Texts mostly in a non-Latin script are rejected by rule. For Latin-script texts, an auxiliary character TF-IDF + Logistic Regression model scores how likely the text is to be in one of the four languages; thresholds per text length were chosen on validation data. Scores are not calibrated confidence.
+
+Held-out test results (MASSIVE 1.1 test split and this project's test split, Latin-script languages only):
+
+| Words | Unsupported text rejected (25 languages seen in training) | Same languages, held out of training | Supported text wrongly rejected |
+|---|---:|---:|---:|
+| 1 | 45.5% | 41.2% | 3.7% |
+| 2–3 | 92.9% | 72.6% | 5.1% |
+| 4–7 | 99.4% | 90.1% | 1.9% |
+| 8+ | 99.9% | 96.5% | 0.7% |
+
+Close relatives are the main weakness: with Azerbaijani held out of training, only 12% of its texts are rejected. The training data includes accent-stripped copies of texts in every language, so Turkish typed without Turkish letters ("Bugun hava cok guzel") is recognised: 3.6% of such test texts are wrongly rejected, against 15.8% without these copies (1.6% when written normally). Full results: `reports/language_gate_metrics.json`.
+
+To reproduce, extract [MASSIVE 1.1](https://amazon-massive-nlu-dataset.s3.amazonaws.com/amazon-massive-dataset-1.1.tar.gz) (CC BY 4.0) to `data/raw/massive/`; the optional `--udhr` test uses the `declaration` folder of the npm package `udhr` 6.0.0:
+
+```bash
+python src/train_language_gate.py --massive data/raw/massive/1.1/data
+python src/evaluate_language_gate.py --massive data/raw/massive/1.1/data
+```
 
 ## Example Predictions
 
@@ -111,18 +150,34 @@ Illustrative inputs, not independently executed predictions.
 
 ```text
 lingualens/
-├── notebooks/
-│   └── 01_data_exploration.ipynb
+├── .streamlit/config.toml
+├── assets/model-performance.svg
+├── notebooks/01_data_exploration.ipynb
+├── models/
+│   ├── language_detector_char.joblib
+│   └── language_gate.joblib
+├── reports/
+│   ├── test_results.json
+│   ├── language_gate_metrics.json
+│   └── length_experiment/
 ├── src/
 │   ├── data_exploration.py
 │   ├── prepare_dataset.py
 │   ├── prepare_short_dataset.py
 │   ├── train_baseline.py
+│   ├── save_test_results.py
+│   ├── length_experiment.py
+│   ├── gate_data.py
+│   ├── train_language_gate.py
+│   ├── evaluate_language_gate.py
+│   ├── language_gate.py
+│   ├── csv_input.py
+│   ├── lingualens_app.py
 │   ├── predict.py
 │   └── web_app.py
+├── tests/
 ├── main.py
 ├── requirements.txt
-├── .gitignore
 └── README.md
 ```
 
@@ -131,8 +186,13 @@ lingualens/
 ```bash
 git clone https://github.com/blgmstf332/lingualens.git
 cd lingualens
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+python -m streamlit run src/lingualens_app.py
 ```
+
+Python 3.12 or newer is required. The trained models are included, so the application runs without the dataset.
+
+### Reproducing the Training
 
 Download and extract the dataset to:
 
@@ -146,10 +206,10 @@ python src/prepare_short_dataset.py
 python src/train_baseline.py
 ```
 
-Launch the web application:
+Run the tests (`pip install pytest` first):
 
 ```bash
-python -m streamlit run src/lingualens_app.py
+python -m pytest
 ```
 
 Alternatively, use the command-line interface:
@@ -158,12 +218,12 @@ Alternatively, use the command-line interface:
 python src/predict.py
 ```
 
-The dataset and trained model are not tracked in Git. The training script generates the character model as a Joblib artifact.
+The dataset is not tracked in Git: it is published as CC0, but the Common Voice releases it derives from ask users not to re-host them. The word model is not tracked either; `src/length_experiment.py` retrains it when it is missing.
 
 ## Limitations & Future Improvements
 
 - Extend support to additional languages.
-- Introduce unknown-language detection.
+- Improve unsupported-language detection for single words and close relatives of the supported languages (e.g. Gagauz, Crimean Tatar, Scots).
 - Improve classification of ambiguous and extremely short texts.
 - Evaluate multilingual and code-switched inputs.
 - Validate generalization on independent real-world datasets.

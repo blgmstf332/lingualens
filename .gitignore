@@ -12,7 +12,12 @@ env/
 data/
 
 # Eğitilmiş model dosyaları
-models/
+models/*
+!models/language_detector_char.joblib
+!models/language_gate.joblib
+
+# Test cümlelerinden parçalar içerir
+reports/length_experiment/kontrollu_tahminler.csv.gz
 
 # Jupyter geçici dosyaları
 .ipynb_checkpoints/
